@@ -7,7 +7,7 @@ threat-intel feeds.
 
 - **Live dashboard:** https://soc.shucayb.com
 - **Public feeds:** https://api.shucayb.com/feeds/metadata (mirrored daily to
-  [honeypot-threat-intel](https://github.com/shucayb1/honeypot-threat-intel))
+  [honeypot-threat-intel](https://github.com/shucayb-sec/honeypot-threat-intel))
 
 > Built as a personal security-engineering lab. It runs real internet-facing
 > honeypots, so read [Safety](#safety) before deploying your own.
@@ -88,7 +88,7 @@ Full step-by-step guide, including history import, firewall and cron jobs:
 [DEPLOY.md](DEPLOY.md).
 
 ```bash
-git clone https://github.com/shucayb1/honeypot-soc.git /opt/soc && cd /opt/soc
+git clone https://github.com/shucayb-sec/honeypot-soc.git /opt/soc && cd /opt/soc
 cp .env.example .env && chmod 600 .env && nano .env   # set passwords, IGNORE_IPS, FEED_EXCLUDE_IPS
 mkdir -p geoip && ./scripts/geoip-update.sh             # needs MAXMIND_LICENSE_KEY
 # Move your admin SSH off port 22 FIRST (Cowrie takes it). See DEPLOY.md step 2.
