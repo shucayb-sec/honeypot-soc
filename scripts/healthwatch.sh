@@ -19,9 +19,9 @@ CONTAINERS=(soc-cowrie soc-porttrap soc-clickhouse soc-vector soc-api soc-caddy)
 mkdir -p "$STATE_DIR"
 
 post() {
-  [[ -n "${DISCORD_WEBHOOK_URL:-}" ]] || { echo "$1"; return; }
+  [[ -n "${HEALTH_WEBHOOK_URL:-}" ]] || { echo "$1"; return; }
   python3 -c 'import json,sys; print(json.dumps({"content": sys.argv[1]}))' "$1" |
-    curl -s -m 10 -H 'Content-Type: application/json' -d @- "$DISCORD_WEBHOOK_URL" >/dev/null || true
+    curl -s -m 10 -H 'Content-Type: application/json' -d @- "$HEALTH_WEBHOOK_URL" >/dev/null || true
 }
 
 # problem <key> <message>  /  ok <key> <recovery message>
