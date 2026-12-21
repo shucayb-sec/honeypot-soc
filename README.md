@@ -63,10 +63,11 @@ the image allows it.
 ClickHouse query parameters (`{name:Type}`), so an IP or search term from a
 URL can't inject SQL.
 
-**Feeds that don't leak.** Feed output drops private and reserved ranges,
+**Feeds that don't leak, and don't hang.** Feed output drops private and reserved ranges,
 your own test traffic (`IGNORE_IPS`), and anything listed in
 `FEED_EXCLUDE_IPS` (home IP, the server's own IP). Connectivity-check domains
-(ipify, wikipedia, ...) are never published as malware URLs.
+(ipify, wikipedia, ...) are never published as malware URLs. Feed endpoints only read caches, so a request after a restart gets
+a quick 503 instead of waiting minutes on enrichment lookups.
 
 **Why ClickHouse over Splunk.** v1 ran Splunk, which needed 4 to 6 GB RAM for
 about 20 MB/day of data. v2 moved to ClickHouse, imported 6.3 million
@@ -77,6 +78,7 @@ historic events, and runs the whole stack in roughly a tenth of the memory.
 | Endpoint | Content |
 |---|---|
 | `/feeds/ips.txt` | Attacker IPv4s with risk score ≥ 45 over 7 days |
+| `/feeds/ips_all.txt` | Every attacker IPv4 seen in the last `FEED_ALL_DAYS` days (default 7), no threshold |
 | `/feeds/hashes.txt` | SHA-256 of captured payloads flagged by ≥ 1 VirusTotal engine |
 | `/feeds/urls.txt` | Malware download URLs seen in attacker commands (never fetched by the backend) |
 | `/feeds/stix` | STIX 2.1 bundle of the IP and hash indicators |

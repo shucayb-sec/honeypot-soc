@@ -8,7 +8,7 @@ RUN useradd --system --uid 10002 --home /app api \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py ./
+COPY --chmod=644 main.py ./
 
 USER api
 EXPOSE 8000

@@ -130,6 +130,7 @@ services:
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
       IGNORE_IPS: ${IGNORE_IPS:-127.0.0.1}
       FEED_EXCLUDE_IPS: ${FEED_EXCLUDE_IPS:-}         # never publish these in /feeds/*
+      FEED_ALL_DAYS: ${FEED_ALL_DAYS:-7}              # window for /feeds/ips_all.txt
     volumes:
       - api-data:/data                      # notes.db (notes, harvested URLs, alert history)
       - cowrie-var:/cowrie-var:ro           # captured payloads for the Malware tab

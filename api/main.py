@@ -1,4 +1,4 @@
-# main.py — Honeypot SOC API v8.1.0 (ClickHouse backend)
+# main.py — Honeypot SOC API v8.2.0 (ClickHouse backend)
 # ---------------------------------------------------------------------------
 # All heavy endpoints served from cache. Background threads refresh on
 # staggered schedules so the event store is never hit by concurrent heavy queries.
@@ -10,6 +10,8 @@
 # flood collapse) — see DISCORD ALERTING section.
 #
 # v8.1.0: FEED_EXCLUDE_IPS keeps operator/server IPs out of public feeds.
+# v8.2.0: /feeds/ips_all.txt (every attacker IP seen); feeds never block on a
+#         cold cache (503 while warming), /feeds/metadata answers instantly.
 # All secrets come from the environment (.env) — nothing is hardcoded.
 # ---------------------------------------------------------------------------
 
@@ -106,6 +108,9 @@ CACHE_TTL_TRENDS = 300
 FEED_MIN_RISK = 45          # risk_score threshold for an IP to enter the feed
 FEED_MIN_VT_MALICIOUS = 1   # VT engines flagging a hash before it enters the feed
 FEED_IDENTITY_NAME = "shucayb.com honeypot network"
+# "All attackers seen" feed: every source IP in the last N days, no risk threshold.
+FEED_ALL_DAYS = int(os.environ.get("FEED_ALL_DAYS", "7"))
+CACHE_TTL_ALL_IPS = 900
 
 # ---------------------------------------------------------------------------
 # URL HARVESTER — download-URL IOC logging (no fetching)
@@ -175,6 +180,7 @@ risk_cache = {"data": None, "ts": 0.0}
 services_cache = {"data": None, "ts": 0.0}
 harvest_cache = {"data": None, "ts": 0.0}
 trends_cache = {"data": None, "ts": 0.0}
+all_ips_cache = {"data": None, "ts": 0.0}
 
 abuse_cache: dict[str, dict] = {}
 abuse_cache_ts: dict[str, float] = {}
@@ -187,7 +193,7 @@ dns_cache: dict[str, tuple] = {}          # host -> (ip, ts) for payload hosting
 # ===========================================================================
 # APP
 # ===========================================================================
-app = FastAPI(title="Honeypot SOC API", version="8.1.0")
+app = FastAPI(title="Honeypot SOC API", version="8.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1383,12 +1389,18 @@ def build_trends() -> dict:
 # THREAT FEEDS — STIX 2.1 + plaintext, built from the existing caches
 # (no extra query load; risk + downloads caches already hold the IOCs)
 # ===========================================================================
-def _feed_ips() -> list[dict]:
-    rows = risk_cache.get("data")
+def _warm(cache: dict, name: str):
+    """Feeds read caches only. Building them inline (40 AbuseIPDB lookups,
+    VirusTotal at 4 req/min) made a request after a restart hang for minutes."""
+    rows = cache.get("data")
     if rows is None:
-        rows = build_risk()
-        risk_cache["data"] = rows
-        risk_cache["ts"] = now_epoch()
+        raise HTTPException(status_code=503, detail=f"{name} feed warming up after a restart, retry in a few minutes",
+                            headers={"Retry-After": "120"})
+    return rows
+
+
+def _feed_ips() -> list[dict]:
+    rows = _warm(risk_cache, "risk")
     return [r for r in rows
             if r.get("risk_score", 0) >= FEED_MIN_RISK and feed_ip_allowed(r.get("ip"))]
 
@@ -1417,16 +1429,28 @@ def feed_url_allowed(url: str) -> bool:
     return feed_ip_allowed(host)
 
 
+def build_all_ips() -> list[dict]:
+    """Every source IP seen in the last FEED_ALL_DAYS days, any activity."""
+    rows = ch(f"""
+        SELECT src_ip, count() AS events, toString(max(ts)) AS last_seen
+        FROM events
+        WHERE {base_filter()} AND src_ip != ''
+          AND ts >= now64() - toIntervalDay({{days:UInt16}})
+        GROUP BY src_ip ORDER BY events DESC""", days=FEED_ALL_DAYS)
+    return [{"ip": r["src_ip"], "events": int(r["events"]), "last_seen": r["last_seen"]}
+            for r in rows if feed_ip_allowed(r.get("src_ip"))]
+
+
+def _feed_all_ips() -> list[dict]:
+    return [r for r in _warm(all_ips_cache, "all-ips") if feed_ip_allowed(r.get("ip"))]
+
+
 def _utc_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _feed_hashes() -> list[dict]:
-    rows = downloads_cache.get("data")
-    if rows is None:
-        rows = build_downloads()
-        downloads_cache["data"] = rows
-        downloads_cache["ts"] = now_epoch()
+    rows = _warm(downloads_cache, "downloads")
     out = []
     for r in rows:
         sha = r.get("shasum")
@@ -1729,6 +1753,7 @@ def start_cache_threads():
     threading.Thread(target=_loop, args=(build_services, services_cache, "services", 200, CACHE_TTL_SERVICES), daemon=True).start()
     threading.Thread(target=_loop, args=(build_harvest, harvest_cache, "harvest", 45, CACHE_TTL_HARVEST), daemon=True).start()
     threading.Thread(target=_loop, args=(build_trends, trends_cache, "trends", 225, CACHE_TTL_TRENDS), daemon=True).start()
+    threading.Thread(target=_loop, args=(build_all_ips, all_ips_cache, "all-ips", 60, CACHE_TTL_ALL_IPS), daemon=True).start()
     print("[startup] 11 staggered cache threads launched")
     if ENABLE_DISCORD_ALERTS and DISCORD_WEBHOOK_URL:
         threading.Thread(target=_discord_alerter_loop, daemon=True).start()
@@ -1966,6 +1991,20 @@ def feeds_ips_txt():
     return Response(content="\n".join(lines) + "\n", media_type="text/plain")
 
 
+@app.get("/feeds/ips_all.txt")
+def feeds_ips_all_txt():
+    """Every attacker IP seen, no risk threshold. Bigger, noisier blocklist."""
+    rows = _feed_all_ips()
+    lines = [
+        "# shucayb.com honeypot network — ALL attacker IPs seen (no risk threshold)",
+        f"# generated: {_utc_iso()}",
+        f"# window: last {FEED_ALL_DAYS} days, any connection to a honeypot port",
+        "# note: includes research scanners; prefer rate-limit/alert over hard block",
+        f"# count: {len(rows)}",
+    ] + [r["ip"] for r in rows]
+    return Response(content="\n".join(lines) + "\n", media_type="text/plain")
+
+
 @app.get("/feeds/hashes.txt")
 def feeds_hashes_txt():
     rows = _feed_hashes()
@@ -1984,7 +2023,7 @@ def feeds_urls_txt():
     by the honeypot backend itself — see URL harvester)."""
     rows = harvest_cache.get("data")
     if rows is None:
-        rows = captured_url_list()
+        rows = captured_url_list()     # local SQLite read, cheap — safe inline
     # connectivity-check domains (wikipedia, ipify, …) are NOT malware — never
     # publish them as IOCs, or consumers end up blocking legitimate sites.
     urls = [r["url"] for r in rows if feed_url_allowed(r.get("url"))]
@@ -1999,22 +2038,40 @@ def feeds_urls_txt():
 
 @app.get("/feeds/metadata")
 def feeds_metadata():
-    ips = _feed_ips()
-    hashes = _feed_hashes()
-    urls = [r for r in (harvest_cache.get("data") or captured_url_list())
-            if feed_url_allowed(r.get("url"))]
+    """Answers instantly from caches; a feed whose cache is still warming after
+    a restart shows count null and status "warming"."""
+    def count(fn):
+        try:
+            return len(fn())
+        except HTTPException:
+            return None
+
+    def age(c):
+        return int(now_epoch() - c["ts"]) if c["ts"] else None
+
+    n_ips = count(_feed_ips)
+    n_all = count(_feed_all_ips)
+    n_hashes = count(_feed_hashes)
+    n_urls = len([r for r in (harvest_cache.get("data") or captured_url_list())
+                  if feed_url_allowed(r.get("url"))])
+    warming = None in (n_ips, n_all, n_hashes)
     return {
         "generated": _utc_iso(),
+        "status": "warming" if warming else "ok",
         "publisher": FEED_IDENTITY_NAME,
         "feeds": {
-            "stix": {"path": "/feeds/stix", "format": "STIX 2.1 bundle", "indicators": len(ips) + len(hashes)},
-            "ips": {"path": "/feeds/ips.txt", "format": "newline-delimited IPv4", "count": len(ips), "min_risk_score": FEED_MIN_RISK},
-            "hashes": {"path": "/feeds/hashes.txt", "format": "newline-delimited SHA-256", "count": len(hashes), "min_vt_malicious": FEED_MIN_VT_MALICIOUS},
-            "urls": {"path": "/feeds/urls.txt", "format": "newline-delimited URL", "count": len(urls)},
+            "stix": {"path": "/feeds/stix", "format": "STIX 2.1 bundle",
+                     "indicators": None if None in (n_ips, n_hashes) else n_ips + n_hashes},
+            "ips": {"path": "/feeds/ips.txt", "format": "newline-delimited IPv4", "count": n_ips, "min_risk_score": FEED_MIN_RISK},
+            "ips_all": {"path": "/feeds/ips_all.txt", "format": "newline-delimited IPv4", "count": n_all, "window_days": FEED_ALL_DAYS},
+            "hashes": {"path": "/feeds/hashes.txt", "format": "newline-delimited SHA-256", "count": n_hashes, "min_vt_malicious": FEED_MIN_VT_MALICIOUS},
+            "urls": {"path": "/feeds/urls.txt", "format": "newline-delimited URL", "count": n_urls},
         },
         "source": "Cowrie SSH honeypot + porttrap multi-port sensor",
-        "risk_cache_age_sec": int(now_epoch() - risk_cache["ts"]) if risk_cache["ts"] else None,
-        "downloads_cache_age_sec": int(now_epoch() - downloads_cache["ts"]) if downloads_cache["ts"] else None,
+        "risk_cache_age_sec": age(risk_cache),
+        "all_ips_cache_age_sec": age(all_ips_cache),
+        "downloads_cache_age_sec": age(downloads_cache),
+        "urls_cache_age_sec": age(harvest_cache),
     }
 
 
