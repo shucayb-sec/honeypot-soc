@@ -1,0 +1,55 @@
+# Vector: tails the honeypot logs and ships each JSON line to ClickHouse.
+# Replaces the Splunk Universal Forwarder + Splunk ingest config.
+data_dir: /var/lib/vector          # checkpoints: restarts never duplicate or skip lines
+
+sources:
+  honeypot_logs:
+    type: file
+    include:
+      # trailing * also matches the rotated copies (cowrie.json.2026-11-19,
+      # porttrap-2026-11-19.json) so lines written just before a rotation
+      # are still read; fingerprinting stops the same file being read twice.
+      - /honeylogs/cowrie/log/cowrie/cowrie.json*
+      - /honeylogs/porttrap/porttrap*.json
+    exclude:
+      - "*.gz"
+    read_from: beginning
+    ignore_older_secs: 172800       # never re-read logs older than 2 days
+
+transforms:
+  shape:
+    type: remap
+    inputs: [honeypot_logs]
+    drop_on_abort: true
+    source: |
+      raw = string!(.message)
+      if !starts_with(raw, "{") { abort }
+      parsed, err = parse_json(raw)
+      if err != null { abort }
+
+      # Connection chatter the dashboard never uses (~15% of Cowrie events).
+      eid = to_string(parsed.eventid) ?? ""
+      if includes([
+          "cowrie.session.closed", "cowrie.client.version", "cowrie.client.kex",
+          "cowrie.session.params", "cowrie.log.closed", "cowrie.client.var",
+          "cowrie.client.size"], eid) { abort }
+
+      src = if contains(string(.file) ?? "", "porttrap") { "porttrap" } else { "cowrie" }
+      . = { "raw": raw, "source": src }
+
+sinks:
+  clickhouse:
+    type: clickhouse
+    inputs: [shape]
+    endpoint: http://clickhouse:8123
+    database: honeypot
+    table: events
+    skip_unknown_fields: true
+    compression: gzip
+    auth:
+      strategy: basic
+      user: "${CLICKHOUSE_USER}"
+      password: "${CLICKHOUSE_PASSWORD}"
+    batch:
+      timeout_secs: 5
+      max_events: 5000

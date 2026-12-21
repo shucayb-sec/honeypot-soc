@@ -1,0 +1,181 @@
+# Honeypot SOC v2 — single-host stack.  Run from /opt/soc.
+#
+#   honeypot side (internet-facing)        data side (private, no internet)
+#   ┌──────────┐ ┌──────────┐            ┌────────┐   ┌────────────┐   ┌─────┐   ┌───────┐
+#   │  cowrie  │ │ porttrap │──logs──▶   │ vector │──▶│ clickhouse │◀──│ api │◀──│ caddy │◀── 80/443
+#   └──────────┘ └──────────┘  (volume,  └────────┘   └────────────┘   └─────┘   └───────┘
+#        honeynet               read-only)        datanet (internal)        frontnet
+#
+# The ONLY link between the honeypots and the data side is two log volumes,
+# mounted read-only into Vector. The honeypots have no network route to it.
+
+name: soc
+
+x-hardened: &hardened
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  logging:
+    driver: local
+    options: { max-size: "20m", max-file: "3" }
+
+services:
+
+  # ---------------------------------------------------------------- honeypots
+  cowrie:
+    <<: *hardened
+    image: cowrie/cowrie:${COWRIE_TAG:-latest}
+    container_name: soc-cowrie
+    environment:
+      COWRIE_HONEYPOT_SENSOR_NAME: cowrie-uk-1
+      COWRIE_TELNET_ENABLED: "no"          # telnet (23) is handled by porttrap
+    ports:
+      - "22:2222"                           # public SSH -> Cowrie. Admin SSH moves to 3333 first!
+    volumes:
+      - cowrie-var:/cowrie/cowrie-git/var   # cowrie.json + captured payloads + tty logs
+      - cowrie-etc:/cowrie/cowrie-git/etc
+    networks: [honeynet]
+    mem_limit: 512m
+    cpus: 1.0
+
+  porttrap:
+    <<: *hardened
+    build: ./porttrap
+    image: soc/porttrap:v2
+    container_name: soc-porttrap
+    read_only: true
+    tmpfs: [/tmp]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0   # bind 21/23/25 as non-root, no capabilities
+    ports:
+      - "21:21"
+      - "23:23"
+      - "25:25"
+      - "2375:2375"
+      - "3306:3306"
+      - "5432:5432"
+      - "5900:5900"
+      - "6379:6379"
+      - "8080:8080"
+      - "9200:9200"
+      - "27017:27017"
+    volumes:
+      - porttrap-log:/var/log/porttrap
+    networks: [honeynet]
+    mem_limit: 256m
+    cpus: 1.0
+
+  # ---------------------------------------------------------------- data side
+  clickhouse:
+    # Not using &hardened: the image's entrypoint drops from root to the
+    # clickhouse user, which needs the default capabilities.
+    image: clickhouse/clickhouse-server:${CLICKHOUSE_TAG:-25.8}
+    container_name: soc-clickhouse
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: local
+      options: { max-size: "20m", max-file: "3" }
+    environment:
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-soc}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD in .env}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "0"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/init:/docker-entrypoint-initdb.d:ro          # schema, first start only
+      - ./clickhouse/config.d/soc.xml:/etc/clickhouse-server/config.d/soc.xml:ro
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user \"$$CLICKHOUSE_USER\" --password \"$$CLICKHOUSE_PASSWORD\" -q 'SELECT 1'"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks: [datanet]                     # NOT published — no ports at all
+    mem_limit: 4g
+
+  vector:
+    <<: *hardened
+    image: timberio/vector:${VECTOR_TAG:-0.46.1-debian}
+    container_name: soc-vector
+    read_only: true
+    command: ["--config", "/etc/vector/vector.yaml"]
+    environment:
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-soc}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    volumes:
+      - ./vector/vector.yaml:/etc/vector/vector.yaml:ro
+      - vector-data:/var/lib/vector         # read checkpoints
+      - cowrie-var:/honeylogs/cowrie:ro     # read-only: can't touch honeypot files
+      - porttrap-log:/honeylogs/porttrap:ro
+    networks: [datanet]
+    depends_on:
+      clickhouse: { condition: service_healthy }
+    mem_limit: 256m
+
+  api:
+    <<: *hardened
+    build: ./api
+    image: soc/api:v2
+    container_name: soc-api
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-soc}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      ABUSEIPDB_KEY: ${ABUSEIPDB_KEY:-}
+      VT_API_KEY: ${VT_API_KEY:-}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+      IGNORE_IPS: ${IGNORE_IPS:-127.0.0.1}
+      FEED_EXCLUDE_IPS: ${FEED_EXCLUDE_IPS:-}         # never publish these in /feeds/*
+    volumes:
+      - api-data:/data                      # notes.db (notes, harvested URLs, alert history)
+      - cowrie-var:/cowrie-var:ro           # captured payloads for the Malware tab
+      - ./geoip:/geoip:ro                   # GeoLite2-City.mmdb (country/city lookups)
+    networks: [datanet, frontnet]
+    depends_on:
+      clickhouse: { condition: service_healthy }
+    mem_limit: 512m
+
+  caddy:
+    <<: *hardened
+    image: caddy:2
+    container_name: soc-caddy
+    cap_add: [NET_BIND_SERVICE]             # bind 80/443
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./web:/srv:ro
+      - caddy-data:/data                    # TLS certificates
+      - caddy-config:/config
+    networks: [frontnet]
+    depends_on: [api]
+    mem_limit: 256m
+
+# Fixed subnets so firewall rules (DOCKER-USER chain) can target them later.
+networks:
+  honeynet:
+    ipam: { config: [{ subnet: 172.30.10.0/24 }] }
+  datanet:
+    internal: true                          # no internet at all
+    ipam: { config: [{ subnet: 172.30.20.0/24 }] }
+  frontnet:
+    ipam: { config: [{ subnet: 172.30.30.0/24 }] }
+
+volumes:
+  cowrie-var:
+  cowrie-etc:
+  porttrap-log:
+  clickhouse-data:
+  vector-data:
+  api-data:
+  caddy-data:
+  caddy-config:

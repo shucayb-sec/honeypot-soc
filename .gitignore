@@ -1,0 +1,32 @@
+# --- secrets ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+
+# --- data / licensed files (never commit) ---
+geoip/
+*.mmdb
+*.json.gz
+*.tgz
+*.db
+*.sqlite*
+downloads/
+captures/
+logs/
+*.log
+
+# --- backups and editor junk ---
+*.bak
+*.bak-*
+*.bak[0-9]*
+*~
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/

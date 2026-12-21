@@ -1,0 +1,31 @@
+{
+	email {$ACME_EMAIL}
+}
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		-Server
+	}
+}
+
+# Dashboard (static). CSP lists exactly what index.html loads:
+# Leaflet (unpkg), Google Fonts, Esri map tiles, and the API.
+soc.shucayb.com {
+	import security_headers
+	header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://services.arcgisonline.com https://unpkg.com; connect-src https://api.shucayb.com; frame-ancestors 'none'; base-uri 'self'"
+	root * /srv
+	encode zstd gzip
+	file_server
+}
+
+# API (threat feeds are published under this hostname — keep it)
+api.shucayb.com {
+	import security_headers
+	encode zstd gzip
+	reverse_proxy api:8000
+}
