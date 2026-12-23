@@ -1,4 +1,4 @@
-# main.py — Honeypot SOC API v8.2.0 (ClickHouse backend)
+# main.py — Honeypot SOC API v8.2.1 (ClickHouse backend)
 # ---------------------------------------------------------------------------
 # All heavy endpoints served from cache. Background threads refresh on
 # staggered schedules so the event store is never hit by concurrent heavy queries.
@@ -12,6 +12,7 @@
 # v8.1.0: FEED_EXCLUDE_IPS keeps operator/server IPs out of public feeds.
 # v8.2.0: /feeds/ips_all.txt (every attacker IP seen); feeds never block on a
 #         cold cache (503 while warming), /feeds/metadata answers instantly.
+# v8.2.1: hash feed deduplicated (one line per SHA-256 in txt, STIX, metadata).
 # All secrets come from the environment (.env) — nothing is hardcoded.
 # ---------------------------------------------------------------------------
 
@@ -193,7 +194,7 @@ dns_cache: dict[str, tuple] = {}          # host -> (ip, ts) for payload hosting
 # ===========================================================================
 # APP
 # ===========================================================================
-app = FastAPI(title="Honeypot SOC API", version="8.2.0")
+app = FastAPI(title="Honeypot SOC API", version="8.2.1")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1450,22 +1451,30 @@ def _utc_iso() -> str:
 
 
 def _feed_hashes() -> list[dict]:
+    """One entry per SHA-256. The downloads cache has a row per
+    (source IP, URL, file), so the same payload dropped by many attackers
+    appeared many times. Rows arrive newest first, so the first one seen
+    keeps the latest last_seen."""
     rows = _warm(downloads_cache, "downloads")
-    out = []
+    out: dict[str, dict] = {}
     for r in rows:
-        sha = r.get("shasum")
+        sha = (r.get("shasum") or "").strip().lower()
         if not sha or sha == "-":
             continue
         vt = r.get("virustotal") or {}
         mal = int(vt.get("malicious", 0) or 0) if vt.get("found") else 0
-        if mal >= FEED_MIN_VT_MALICIOUS:
-            out.append({
-                "sha256": sha,
-                "vt_malicious": mal,
-                "label": vt.get("popular_threat_label") or vt.get("meaningful_name") or "",
-                "last_seen": r.get("time", "-"),
-            })
-    return out
+        if mal < FEED_MIN_VT_MALICIOUS:
+            continue
+        if sha in out:
+            out[sha]["vt_malicious"] = max(out[sha]["vt_malicious"], mal)
+            continue
+        out[sha] = {
+            "sha256": sha,
+            "vt_malicious": mal,
+            "label": vt.get("popular_threat_label") or vt.get("meaningful_name") or "",
+            "last_seen": r.get("time", "-"),
+        }
+    return list(out.values())
 
 
 def _stix_id(kind: str, value: str) -> str:
