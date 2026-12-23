@@ -121,9 +121,7 @@ such as S3 + CloudFront, pointing at the API hostname.
   outside a sandbox, and never commit it: GitHub bans malware.
 - Check your provider's terms of service allow honeypots.
 
-## Licence
+Not affiliated with the Cowrie project. Cowrie is a separate BSD-licensed
+project, pulled as the upstream image and not redistributed here.
 
-Code: [MIT](LICENSE). Feed data in the companion repo: CC BY 4.0.
-
-Not affiliated with the Cowrie project. Cowrie is BSD-licensed and pulled
-as the upstream image; it isn't redistributed here.
+Licence: MIT
